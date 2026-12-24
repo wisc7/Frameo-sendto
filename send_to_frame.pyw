@@ -10,6 +10,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 
+import rawpy
 from PIL import Image, ImageOps
 
 if getattr(sys, "frozen", False):
@@ -20,7 +21,10 @@ else:
 UNFRAMEO_BIN = BASE_DIR / "unframeo.exe"
 CONFIG_FILE = BASE_DIR / "frameo_config.json"
 
-SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+STANDARD_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+RAW_EXTS = {".nef", ".nrw", ".cr2", ".cr3", ".arw", ".dng", ".orf", ".rw2", ".raf", ".pef", ".srw"}
+SUPPORTED_EXTS = STANDARD_EXTS | RAW_EXTS
+
 BATCH_LIMIT = 50
 IDLE_AFTER_SEND_SEC = 3.5
 INACTIVITY_TIMEOUT_SEC = 10.0
@@ -222,32 +226,47 @@ def collect_images(paths: list[str]) -> list[Path]:
     return images
 
 
+def convert_raw_to_temp_jpg(src: Path, dest: Path) -> None:
+    # Reads the original RAW/NEF in read-only mode and writes a resized JPG to temp_dir
+    with rawpy.imread(str(src)) as raw:
+        rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False, output_bps=8)
+    with Image.fromarray(rgb) as img:
+        img.thumbnail((MAX_LONG_EDGE, MAX_LONG_EDGE), RESAMPLE_FILTER)
+        img.save(dest, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+
+
 def prepare_resized_images(files: list[Path], temp_dir: Path) -> tuple[list[Path], list[str]]:
     prepared: list[Path] = []
     warnings: list[str] = []
     for idx, src in enumerate(files):
         dest = temp_dir / f"{idx:04d}_{src.stem}.jpg"
+        ext = src.suffix.lower()
         try:
-            with Image.open(src) as img:
-                exif = img.getexif()
-                img = ImageOps.exif_transpose(img)
-                if exif and EXIF_ORIENTATION_TAG in exif:
-                    exif[EXIF_ORIENTATION_TAG] = 1
-
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                img.thumbnail((MAX_LONG_EDGE, MAX_LONG_EDGE), RESAMPLE_FILTER)
-
-                save_kwargs = {"format": "JPEG", "quality": JPEG_QUALITY, "optimize": True}
-                if exif:
-                    save_kwargs["exif"] = exif.tobytes()
-                img.save(dest, **save_kwargs)
+            if ext in RAW_EXTS:
+                convert_raw_to_temp_jpg(src, dest)
                 prepared.append(dest)
+            else:
+                with Image.open(src) as img:
+                    exif = img.getexif()
+                    img = ImageOps.exif_transpose(img)
+                    if exif and EXIF_ORIENTATION_TAG in exif:
+                        exif[EXIF_ORIENTATION_TAG] = 1
+
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    img.thumbnail((MAX_LONG_EDGE, MAX_LONG_EDGE), RESAMPLE_FILTER)
+
+                    save_kwargs = {"format": "JPEG", "quality": JPEG_QUALITY, "optimize": True}
+                    if exif:
+                        save_kwargs["exif"] = exif.tobytes()
+                    img.save(dest, **save_kwargs)
+                    prepared.append(dest)
         except Exception as exc:
             warnings.append(f"{src.name}: {exc}")
-            fallback = temp_dir / f"{idx:04d}_{src.name}"
-            shutil.copy2(src, fallback)
-            prepared.append(fallback)
+            if ext in STANDARD_EXTS:
+                fallback = temp_dir / f"{idx:04d}_{src.name}"
+                shutil.copy2(src, fallback)
+                prepared.append(fallback)
     return prepared, warnings
 
 
@@ -352,10 +371,11 @@ def run() -> None:
 
     images = collect_images(sys.argv[1:])
     if not images:
-        notify_windows("Frameo — Nothing to Send", "No supported images (.jpg, .png, .webp) were selected.", is_error=True)
+        notify_windows("Frameo — Nothing to Send", "No supported photos or RAW files were selected.", is_error=True)
         return
 
     all_warnings: list[str] = []
+    sent_total = 0
     with tempfile.TemporaryDirectory(prefix="frameo_upload_") as tmp:
         temp_dir = Path(tmp)
         for i in range(0, len(images), BATCH_LIMIT):
@@ -367,14 +387,17 @@ def run() -> None:
                 if not ok:
                     notify_windows("Frameo — Upload Failed", err_msg[:180], is_error=True)
                     return
+                sent_total += 1
 
-    if all_warnings:
+    if sent_total == 0 and all_warnings:
+        notify_windows("Frameo — Conversion Failed", all_warnings[0][:180], is_error=True)
+    elif all_warnings:
         notify_windows(
-            f"Frameo — Sent {len(images)} photo(s) (with warnings)",
-            f"Sent {len(all_warnings)} original(s) without resizing: {all_warnings[0][:90]}",
+            f"Frameo — Sent {sent_total} photo(s) (with warnings)",
+            f"Skipped/unresized {len(all_warnings)} file(s): {all_warnings[0][:90]}",
         )
     else:
-        notify_windows("Frameo — Sent!", f"Successfully sent {len(images)} photo(s) to your frame.")
+        notify_windows("Frameo — Sent!", f"Successfully sent {sent_total} photo(s) to your frame.")
 
 
 if __name__ == "__main__":
