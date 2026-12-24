@@ -1,1 +1,6 @@
 compiled code
+
+unframeo.exe is compiled from
+http://github.com/borje/unframeo/blob/main/README.md
+
+please see that page for licensing etc.
